@@ -404,6 +404,13 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
 function handleWebSocket(ws: WebSocket, agentName: string): void {
   console.log(`[Switchboard] WebSocket connected: ${agentName}`);
 
+  // Heartbeat liveness: mark alive on connect and on every pong so the 30s
+  // heartbeat below does not terminate healthy clients.
+  (ws as any).isAlive = true;
+  ws.on("pong", () => {
+    (ws as any).isAlive = true;
+  });
+
   // Add to connections
   if (!connections.has(agentName)) {
     connections.set(agentName, new Set());

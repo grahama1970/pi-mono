@@ -15,12 +15,47 @@
  *   PI_AGENT_NAME     - Agent identifier (default: derived from cwd)
  */
 
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import WebSocket from "ws";
 
 const SWITCHBOARD_HTTP = process.env.SWITCHBOARD_URL || "http://127.0.0.1:7890";
 const SWITCHBOARD_WS = process.env.SWITCHBOARD_WS || "ws://127.0.0.1:7890";
+
+// The pi TUI owns stdout/stderr; all diagnostics go to a log file instead.
+const COMMUNICATOR_LOG =
+  process.env.SWITCHBOARD_COMMUNICATOR_LOG ||
+  path.join(os.homedir(), ".pi/agent/logs/communicator.log");
+let logDirCreated = false;
+
+/**
+ * Append a timestamped line to the communicator log file.
+ * Never writes to stdout/stderr and never throws.
+ */
+function log(...args: unknown[]): void {
+  try {
+    if (!logDirCreated) {
+      fs.mkdirSync(path.dirname(COMMUNICATOR_LOG), { recursive: true });
+      logDirCreated = true;
+    }
+    const line = args
+      .map((arg) => {
+        if (typeof arg === "string") return arg;
+        if (arg instanceof Error) return arg.stack || String(arg);
+        try {
+          return JSON.stringify(arg);
+        } catch {
+          return String(arg);
+        }
+      })
+      .join(" ");
+    fs.appendFileSync(COMMUNICATOR_LOG, `[${new Date().toISOString()}] ${line}\n`);
+  } catch {
+    // Swallow log-write failures; logging must never break the extension.
+  }
+}
 
 // Reconnection settings
 const INITIAL_RECONNECT_DELAY = 1000;
@@ -28,25 +63,25 @@ const MAX_RECONNECT_DELAY = 30000;
 const RECONNECT_MULTIPLIER = 2;
 
 interface SwitchboardMessage {
-	id: string;
-	from: string;
-	to: string;
-	type: "task" | "info" | "question" | "response" | "alert";
-	priority: "low" | "normal" | "high" | "urgent";
-	subject?: string;
-	message: string;
-	timestamp: string;
-	metadata?: Record<string, unknown>;
+  id: string;
+  from: string;
+  to: string;
+  type: "task" | "info" | "question" | "response" | "alert";
+  priority: "low" | "normal" | "high" | "urgent";
+  subject?: string;
+  message: string;
+  timestamp: string;
+  metadata?: Record<string, unknown>;
 }
 
 interface WebSocketEvent {
-	type: "message" | "connected" | "ack" | "emitted" | "acked" | "pong";
-	data?: SwitchboardMessage;
-	agent?: string;
-	pendingMessages?: number;
-	id?: string;
-	success?: boolean;
-	timestamp?: number;
+  type: "message" | "connected" | "ack" | "emitted" | "acked" | "pong";
+  data?: SwitchboardMessage;
+  agent?: string;
+  pendingMessages?: number;
+  id?: string;
+  success?: boolean;
+  timestamp?: number;
 }
 
 // Connection state
@@ -64,246 +99,278 @@ const pendingMessages: SwitchboardMessage[] = [];
  * Format a message for display to the agent
  */
 function formatMessage(msg: SwitchboardMessage): string {
-	const priorityLabel: Record<string, string> = {
-		urgent: "[URGENT]",
-		high: "[HIGH]",
-		normal: "",
-		low: "[low]",
-	};
+  const priorityLabel: Record<string, string> = {
+    urgent: "[URGENT]",
+    high: "[HIGH]",
+    normal: "",
+    low: "[low]"
+  };
 
-	const typeLabel: Record<string, string> = {
-		task: "TASK",
-		question: "QUESTION",
-		response: "RESPONSE",
-		alert: "ALERT",
-		info: "INFO",
-	};
+  const typeLabel: Record<string, string> = {
+    task: "TASK",
+    question: "QUESTION",
+    response: "RESPONSE",
+    alert: "ALERT",
+    info: "INFO"
+  };
 
-	const time = new Date(msg.timestamp).toLocaleTimeString();
-	const priority = priorityLabel[msg.priority] || "";
-	const type = typeLabel[msg.type] || msg.type.toUpperCase();
+  const time = new Date(msg.timestamp).toLocaleTimeString();
+  const priority = priorityLabel[msg.priority] || "";
+  const type = typeLabel[msg.type] || msg.type.toUpperCase();
 
-	let output = `\n--- INCOMING MESSAGE ---\n`;
-	output += `${priority} [${type}] From: ${msg.from} @ ${time}\n`;
-	if (msg.subject) output += `Subject: ${msg.subject}\n`;
-	output += `\n${msg.message}\n`;
-	output += `\n(Message ID: ${msg.id})\n`;
-	output += `--- END MESSAGE ---\n`;
+  let output = `\n--- INCOMING MESSAGE ---\n`;
+  output += `${priority} [${type}] From: ${msg.from} @ ${time}\n`;
+  if (msg.subject) output += `Subject: ${msg.subject}\n`;
+  output += `\n${msg.message}\n`;
+  output += `\n(Message ID: ${msg.id})\n`;
+  output += `--- END MESSAGE ---\n`;
 
-	return output;
+  return output;
 }
 
 /**
  * Process a received message
  */
+function shouldAutoAck(msg: SwitchboardMessage): boolean {
+  // Watchdog has durable receipts under ~/.local/state/project-watchdog; once
+  // a Pi pane displays the notification, keeping it in Switchboard only makes
+  // every /reload replay the same backlog. Tasks/questions from humans still
+  // require explicit handling.
+  return (msg.type === "info" && msg.priority === "low")
+    || msg.from === "project-watchdog-bridge";
+}
+
+function ackIfNeeded(msg: SwitchboardMessage): void {
+  if (shouldAutoAck(msg) && ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "ack", id: msg.id }));
+  }
+}
+
 function handleIncomingMessage(msg: SwitchboardMessage): void {
-	if (!sendHandler) {
-		// Queue for later if send handler not ready
-		pendingMessages.push(msg);
-		return;
-	}
+  if (!sendHandler) {
+    // Queue for later if send handler not ready
+    pendingMessages.push(msg);
+    return;
+  }
 
-	const formatted = formatMessage(msg);
-	sendHandler!(formatted);
-
-	// Auto-acknowledge low priority info messages
-	if (msg.type === "info" && msg.priority === "low" && ws?.readyState === WebSocket.OPEN) {
-		ws.send(JSON.stringify({ type: "ack", id: msg.id }));
-	}
+  const formatted = formatMessage(msg);
+  sendHandler(formatted);
+  ackIfNeeded(msg);
 }
 
 /**
  * Flush any pending messages
  */
 function flushPendingMessages(): void {
-	if (!sendHandler || pendingMessages.length === 0) return;
+  if (!sendHandler || pendingMessages.length === 0) return;
 
-	for (const msg of pendingMessages) {
-		const formatted = formatMessage(msg);
-		sendHandler(formatted);
-	}
-	pendingMessages.length = 0;
+  for (const msg of pendingMessages) {
+    const formatted = formatMessage(msg);
+    sendHandler(formatted);
+    ackIfNeeded(msg);
+  }
+  pendingMessages.length = 0;
 }
 
 /**
  * Connect to Switchboard via WebSocket
  */
 function connect(name: string): void {
-	if (isConnecting || (ws && ws.readyState === WebSocket.OPEN)) return;
+  if (isConnecting || (ws && ws.readyState === WebSocket.OPEN)) return;
 
-	isConnecting = true;
-	agentName = name;
+  isConnecting = true;
+  agentName = name;
 
-	const url = `${SWITCHBOARD_WS}?agent=${encodeURIComponent(name)}`;
+  const url = `${SWITCHBOARD_WS}?agent=${encodeURIComponent(name)}`;
 
-	try {
-		ws = new WebSocket(url);
+  try {
+    ws = new WebSocket(url);
 
-		ws.on("open", () => {
-			isConnecting = false;
-			reconnectDelay = INITIAL_RECONNECT_DELAY; // Reset on successful connection
-			// Silent - connection status is internal detail
-		});
+    ws.on("open", () => {
+      isConnecting = false;
+      reconnectDelay = INITIAL_RECONNECT_DELAY; // Reset on successful connection
+      log(`[Communicator] Connected to Switchboard as "${name}"`);
+    });
 
-		ws.on("message", (data) => {
-			try {
-				const event: WebSocketEvent = JSON.parse(data.toString());
+    ws.on("message", (data) => {
+      try {
+        const event: WebSocketEvent = JSON.parse(data.toString());
 
-				switch (event.type) {
-					case "connected":
-						// Silent - registration is internal detail
-						break;
+        switch (event.type) {
+          case "connected":
+            log(`[Communicator] Registered with ${event.pendingMessages || 0} pending messages`);
+            break;
 
-					case "message":
-						if (event.data) {
-							handleIncomingMessage(event.data);
-						}
-						break;
+          case "message":
+            if (event.data) {
+              handleIncomingMessage(event.data);
+            }
+            break;
 
-					case "ack":
-						// Silent - ack confirmations are internal
-						break;
+          case "ack":
+            // Another agent acknowledged our message
+            log(`[Communicator] Message ${event.id} was acknowledged`);
+            break;
 
-					case "emitted":
-						// Silent - send confirmations are internal
-						break;
+          case "emitted":
+            log(`[Communicator] Message sent: ${event.id}`);
+            break;
 
-					case "acked":
-						// Silent - ack confirmations are internal
-						break;
-				}
-			} catch (_e) {
-				// Silent - parse errors are internal
-			}
-		});
+          case "acked":
+            log(`[Communicator] Acknowledged: ${event.id}`);
+            break;
+        }
+      } catch (e) {
+        log("[Communicator] Failed to parse WebSocket message:", e);
+      }
+    });
 
-		ws.on("close", (_code, _reason) => {
-			isConnecting = false;
-			ws = null;
-			// Silent - disconnection is internal, will auto-reconnect
+    ws.on("close", (code, reason) => {
+      isConnecting = false;
+      ws = null;
+      log(`[Communicator] Disconnected (${code}: ${reason || "unknown"})`);
 
-			// Schedule reconnection
-			if (reconnectTimer) clearTimeout(reconnectTimer);
-			reconnectTimer = setTimeout(() => {
-				if (agentName) {
-					// Silent reconnection
-					connect(agentName);
-					reconnectDelay = Math.min(reconnectDelay * RECONNECT_MULTIPLIER, MAX_RECONNECT_DELAY);
-				}
-			}, reconnectDelay);
-		});
+      // Schedule reconnection only while this copy still has a registered
+      // agent; dispose() clears agentName so a reloaded-away copy never
+      // schedules a new reconnect timer.
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (!agentName) {
+        reconnectTimer = null;
+        return;
+      }
+      reconnectTimer = setTimeout(() => {
+        if (agentName) {
+          log(`[Communicator] Reconnecting in ${reconnectDelay}ms...`);
+          connect(agentName);
+          reconnectDelay = Math.min(reconnectDelay * RECONNECT_MULTIPLIER, MAX_RECONNECT_DELAY);
+        }
+      }, reconnectDelay);
+    });
 
-		ws.on("error", (_err) => {
-			isConnecting = false;
-			// Silent - error will trigger close event, which handles reconnection
-		});
-	} catch (_e) {
-		isConnecting = false;
-		// Silent - WebSocket creation failure, will retry via reconnect logic
-	}
+    ws.on("error", (err) => {
+      isConnecting = false;
+      // Error will trigger close event, which handles reconnection
+      if ((err as any).code !== "ECONNREFUSED") {
+        log("[Communicator] WebSocket error:", err.message);
+      }
+    });
+  } catch (e) {
+    isConnecting = false;
+    log("[Communicator] Failed to create WebSocket:", e);
+  }
 }
 
 /**
  * Disconnect from Switchboard
  */
-export function disconnect(): void {
-	if (reconnectTimer) {
-		clearTimeout(reconnectTimer);
-		reconnectTimer = null;
-	}
+function disconnect(): void {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
 
-	if (ws) {
-		ws.close(1000, "Agent shutting down");
-		ws = null;
-	}
+  if (ws) {
+    ws.close(1000, "Agent shutting down");
+    ws = null;
+  }
 
-	agentName = null;
-	sendHandler = null;
+  agentName = null;
+  sendHandler = null;
 }
 
 /**
  * Send a message via WebSocket (if connected) or HTTP fallback
  */
 async function emitMessage(
-	to: string,
-	message: string,
-	options: { type?: string; priority?: string; subject?: string } = {},
+  to: string,
+  message: string,
+  options: { type?: string; priority?: string; subject?: string } = {}
 ): Promise<boolean> {
-	// Try WebSocket first
-	if (ws && ws.readyState === WebSocket.OPEN) {
-		ws.send(
-			JSON.stringify({
-				type: "emit",
-				to,
-				message,
-				msgType: options.type || "info",
-				priority: options.priority || "normal",
-				subject: options.subject,
-			}),
-		);
-		return true;
-	}
+  // Try WebSocket first
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(
+      JSON.stringify({
+        type: "emit",
+        to,
+        message,
+        msgType: options.type || "info",
+        priority: options.priority || "normal",
+        subject: options.subject
+      })
+    );
+    return true;
+  }
 
-	// HTTP fallback
-	try {
-		const response = await fetch(`${SWITCHBOARD_HTTP}/emit`, {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({
-				from: agentName || "anonymous",
-				to,
-				message,
-				type: options.type || "info",
-				priority: options.priority || "normal",
-				subject: options.subject,
-			}),
-		});
-		return response.ok;
-	} catch {
-		return false;
-	}
+  // HTTP fallback
+  try {
+    const response = await fetch(`${SWITCHBOARD_HTTP}/emit`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        from: agentName || "anonymous",
+        to,
+        message,
+        type: options.type || "info",
+        priority: options.priority || "normal",
+        subject: options.subject
+      })
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
 }
 
 export default function (pi: ExtensionAPI) {
-	// Create a wrapper for sending messages
-	const sendToAgent = (text: string) => {
-		pi.sendMessage({
-			customType: "switchboard",
-			content: text,
-			display: true,
-		});
-	};
-	sendHandler = sendToAgent;
+  // Singleton across /reload: each reload loads a fresh module copy while the
+  // old copy's WebSocket and reconnect timer keep running. Dispose the previous
+  // copy (clears its reconnect timer, closes its socket with code 1000, and
+  // nulls its agentName so its close handler never reconnects) before wiring
+  // this copy.
+  const G = globalThis as any;
+  if (typeof G.__switchboard_dispose === "function") {
+    G.__switchboard_dispose();
+  }
+  G.__switchboard_dispose = disconnect;
 
-	pi.on("session_start", async (_event, ctx) => {
-		// Derive agent name from project directory
-		const projectName = path.basename(ctx.cwd);
-		const name = process.env.PI_AGENT_NAME || projectName;
+  // Capture the send handler for injecting messages.
+  const originalSend = (text: string) => pi.sendUserMessage(text, { deliverAs: "followUp" });
+  sendHandler = originalSend;
 
-		// Connect via WebSocket
-		connect(name);
-	});
+  // Session start: Connect to Switchboard
+  pi.on("session_start", async (_event, ctx) => {
+    // Derive agent name from project directory
+    const projectName = path.basename(ctx.cwd);
+    const name = process.env.PI_AGENT_NAME || projectName;
 
-	// Agent start: Flush any pending messages and check connection
-	pi.on("agent_start", async () => {
-		// Ensure we have a send handler
-		sendHandler = sendToAgent;
+    // Connect via WebSocket
+    connect(name);
+  });
 
-		// Flush any messages that arrived while idle
-		flushPendingMessages();
+  pi.on("session_shutdown", async () => {
+    disconnect();
+  });
 
-		// Check connection health
-		if (ws && ws.readyState !== WebSocket.OPEN && agentName) {
-			connect(agentName);
-		}
-	});
+  // Agent start: Flush any pending messages and check connection
+  pi.on("agent_start", async () => {
+    // Ensure we have a send handler
+    sendHandler = originalSend;
 
-	// Agent end: Check for unanswered questions
-	pi.on("agent_end", async () => {
-		// Could notify about pending questions here if needed
-	});
+    // Flush any messages that arrived while idle
+    flushPendingMessages();
 
-	// Expose emit function for other hooks/tools (via global)
-	(globalThis as any).__switchboard_emit = emitMessage;
-	(globalThis as any).__switchboard_connected = () => ws?.readyState === WebSocket.OPEN;
+    // Check connection health
+    if (ws && ws.readyState !== WebSocket.OPEN && agentName) {
+      connect(agentName);
+    }
+  });
+
+  // Agent end: Check for unanswered questions
+  pi.on("agent_end", async () => {
+    // Could notify about pending questions here if needed
+  });
+
+  // Expose emit function for other hooks/tools (via global)
+  (globalThis as any).__switchboard_emit = emitMessage;
+  (globalThis as any).__switchboard_connected = () => ws?.readyState === WebSocket.OPEN;
 }
